@@ -175,5 +175,5 @@ I hope we create memories that we'll laugh about even years from now!`,
     signature: 'Your Bestie ❤️',
   },
 
-  publicUrl: '',
+  publicUrl: 'https://vyshhbirthdaywebsite.vercel.app/',
 };
