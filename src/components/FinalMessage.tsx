@@ -118,14 +118,14 @@ export function FinalMessage({
           </button>
         </motion.div>
 
-        {/* Direct, scannable, clickable QR code (no popup, no input box) */}
+        {/* Direct, scannable, clickable QR code (no popup, no input box)
         <motion.div
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 1.3, duration: 0.75 }}
         >
           <WebsiteQRCode url={DEPLOYED_WEBSITE_URL} />
-        </motion.div>
+        </motion.div> */}
       </div>
     </motion.section>
   );
