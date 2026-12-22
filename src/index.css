@@ -1,0 +1,279 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-obsidian: #050208;
+  --glow-pink: #ff2e93;
+  --glow-rose: #ff77bc;
+  --glow-purple: #9d4edd;
+  --paper-cream: #fdf7f0;
+  --paper-warm: #f3e6d8;
+  --ink-plum: #2a1328;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  min-height: 100%;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  background-color: var(--bg-obsidian);
+}
+
+/* Luminous pink-magenta text glow */
+.text-glow-pink {
+  text-shadow:
+    0 0 12px rgba(255, 46, 147, 0.72),
+    0 0 32px rgba(255, 46, 147, 0.45),
+    0 0 64px rgba(157, 78, 221, 0.32);
+}
+
+.text-glow-soft {
+  text-shadow:
+    0 0 14px rgba(255, 119, 188, 0.55),
+    0 0 36px rgba(157, 78, 221, 0.35);
+}
+
+.text-glow-countdown {
+  text-shadow:
+    0 0 24px rgba(255, 46, 147, 0.9),
+    0 0 60px rgba(255, 46, 147, 0.6),
+    0 0 110px rgba(157, 78, 221, 0.5);
+}
+
+/* Subtle shimmering gradient text */
+.text-shimmer {
+  background: linear-gradient(
+    115deg,
+    #fff4fa 0%,
+    #ff9ece 28%,
+    #ffffff 48%,
+    #e5b3ff 72%,
+    #fff4fa 100%
+  );
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmerSweep 5.5s linear infinite;
+}
+
+@keyframes shimmerSweep {
+  0% {
+    background-position: 0% center;
+  }
+  100% {
+    background-position: 220% center;
+  }
+}
+
+/* Archival cream paper surface for open book pages */
+.book-paper {
+  background:
+    radial-gradient(circle at 25% 15%, rgba(255, 255, 255, 0.85), transparent 55%),
+    radial-gradient(circle at 80% 85%, rgba(242, 214, 224, 0.32), transparent 60%),
+    linear-gradient(155deg, #fffcf8 0%, #faf1e7 55%, #f3e4d8 100%);
+  color: #2b1629;
+}
+
+/* Inner spine depth shading (heavier archival gutter feel) */
+.spine-shadow-right {
+  box-shadow:
+    inset 28px 0 38px -18px rgba(34, 9, 28, 0.44),
+    inset 4px 0 8px -2px rgba(24, 6, 20, 0.18);
+}
+
+.spine-shadow-left {
+  box-shadow:
+    inset -28px 0 38px -18px rgba(34, 9, 28, 0.44),
+    inset -4px 0 8px -2px rgba(24, 6, 20, 0.18);
+}
+
+/* Hardcover velvet plum-black cloth look */
+.book-cover-surface {
+  background:
+    radial-gradient(ellipse at 50% 28%, rgba(183, 62, 134, 0.34), transparent 60%),
+    radial-gradient(ellipse at 20% 90%, rgba(114, 46, 179, 0.28), transparent 60%),
+    linear-gradient(145deg, #250b24 0%, #140616 48%, #0d030f 100%);
+}
+
+/* Fine paper grain overlay */
+.paper-grain::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.04;
+  background-image: radial-gradient(#3c1b30 0.6px, transparent 0.6px);
+  background-size: 5px 5px;
+}
+
+/* Soft inner message scrollbar for heartfelt multi-paragraph notes */
+.book-message-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(190, 82, 136, 0.35) transparent;
+}
+
+.book-message-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.book-message-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.book-message-scroll::-webkit-scrollbar-thumb {
+  background: rgba(190, 82, 136, 0.32);
+  border-radius: 999px;
+}
+
+/* Light, jitter-free content settle driven by data-spread-active (pure CSS, never touches .page transform) */
+.page-inner-settle {
+  opacity: 0.88;
+  transform: translate3d(0, 5px, 0);
+  transition:
+    opacity 460ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.page-inner-settle--delay-1 {
+  transition-delay: 60ms;
+}
+
+.page-inner-settle--delay-2 {
+  transition-delay: 130ms;
+}
+
+[data-spread-active='true'] .page-inner-settle {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+/* During manual curl/drag/flipping, hold opacity crisp so text & photos never dim mid-curl */
+.book-stage[data-flip-state='flipping'] .page-inner-settle,
+.book-stage[data-flip-state='user_fold'] .page-inner-settle,
+.book-stage[data-flip-state='fold_corner'] .page-inner-settle {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition-duration: 180ms;
+  transition-delay: 0ms;
+}
+
+/* Dynamic outer book edge rim glow responding to flip state */
+.book-rim-glow {
+  opacity: 0.32;
+  transition:
+    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow:
+    0 0 32px rgba(255, 46, 147, 0.2),
+    0 0 72px rgba(147, 51, 234, 0.16);
+}
+
+.book-stage[data-flip-state='fold_corner'] .book-rim-glow {
+  opacity: 0.62;
+  box-shadow:
+    0 0 42px rgba(255, 94, 176, 0.38),
+    0 0 88px rgba(168, 85, 247, 0.26);
+}
+
+.book-stage[data-flip-state='user_fold'] .book-rim-glow,
+.book-stage[data-flip-state='flipping'] .book-rim-glow {
+  opacity: 0.92;
+  box-shadow:
+    0 0 56px rgba(255, 46, 147, 0.52),
+    0 0 112px rgba(168, 85, 247, 0.36);
+}
+
+/* Subtle edge sweep highlight during flip */
+@keyframes edgeSweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-18%);
+  }
+  45% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(18%);
+  }
+}
+
+.book-edge-sweep {
+  animation: edgeSweep 980ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Dynamic center spine crease overlay for open two-page spread */
+.book-spine-overlay {
+  background: linear-gradient(
+    to right,
+    rgba(24, 6, 20, 0) 0%,
+    rgba(24, 6, 20, 0.12) 28%,
+    rgba(16, 4, 16, 0.36) 47%,
+    rgba(8, 2, 10, 0.5) 50%,
+    rgba(16, 4, 16, 0.34) 53%,
+    rgba(24, 6, 20, 0.1) 72%,
+    rgba(24, 6, 20, 0) 100%
+  );
+  transition: opacity 420ms ease;
+}
+
+/* React PageFlip shadow refinement */
+.stf__wrapper {
+  margin: 0 auto;
+}
+
+.stf__item {
+  box-shadow: 0 3px 16px rgba(0, 0, 0, 0.28);
+}
+
+/* Hide scrollbars cleanly where unwanted */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Slow ambient floating aura */
+@keyframes ambientPulse {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translate(-50%, -50%) scale(1.12);
+    opacity: 0.72;
+  }
+}
+
+.ambient-aura {
+  animation: ambientPulse 8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .text-shimmer,
+  .ambient-aura,
+  .book-edge-sweep {
+    animation: none;
+  }
+
+  .page-inner-settle {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}
