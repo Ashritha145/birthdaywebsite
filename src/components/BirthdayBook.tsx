@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import HTMLFlipBook, { type HTMLFlipBookHandle } from 'react-pageflip';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { motion } from 'framer-motion';
 import { ChevronLeft, ChevronRight, QrCode, Sparkles } from 'lucide-react';
 import type { BirthdayContentConfig } from '../data/birthdayContent';
@@ -13,8 +20,6 @@ import {
   FrontCoverPage,
 } from './BookPage';
 
-type FlipState = 'read' | 'fold_corner' | 'flipping' | 'user_fold';
-
 interface BirthdayBookProps {
   content: BirthdayContentConfig;
   onFinishBook: () => void;
@@ -22,95 +27,343 @@ interface BirthdayBookProps {
 }
 
 interface BookDimensions {
-  width: number;
-  height: number;
+  pageWidth: number;
+  pageHeight: number;
   isPortrait: boolean;
 }
 
-/** Heavier, slower keepsake paper turn duration (ms). */
-const FLIPPING_TIME_MS = 980;
-/** Delay after outer entrance settles before swinging the front cover open automatically. */
-const AUTO_OPEN_DELAY_MS = 1150;
+interface DragState {
+  sheetIndex: number;
+  direction: 'forward' | 'backward';
+  startX: number;
+  angle: number; // 0 (flat right) .. -180 (flat left)
+  pointerId: number;
+}
+
+interface MobileDragState {
+  direction: 'forward' | 'backward';
+  startX: number;
+  progress: number; // 0 .. 1
+  pointerId: number;
+}
+
+/** Realistic weighted physical paper turn duration (ms). */
+const FLIP_DURATION_MS = 860;
+const FLIP_EASING = 'cubic-bezier(0.32, 0.04, 0.16, 1)';
+/** Gentle pause after book enters before automatically swinging the hardcover open. */
+const AUTO_OPEN_DELAY_MS = 950;
+/** Minimum drag distance (px) on click vs scrub detection. */
+const DRAG_THRESHOLD_PX = 6;
+/** Progress fraction required to complete a dragged turn instead of snapping back. */
+const COMMIT_PROGRESS = 0.24;
 
 function computeBookDimensions(): BookDimensions {
   if (typeof window === 'undefined') {
-    return { width: 410, height: 550, isPortrait: false };
+    return { pageWidth: 420, pageHeight: 560, isPortrait: false };
   }
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const isPortrait = vw < 768;
 
   if (isPortrait) {
-    const availW = Math.min(vw - 28, 390);
-    const availH = Math.min(vh - 210, 560);
-    const width = Math.max(260, Math.min(availW, availH * 0.72));
-    const height = Math.round(width / 0.72);
+    const availW = Math.min(vw - 32, 390);
+    const availH = Math.min(vh - 215, 560);
+    const pageWidth = Math.max(264, Math.min(availW, availH * 0.72));
+    const pageHeight = Math.round(Math.min(pageWidth / 0.72, Math.max(390, availH)));
     return {
-      width: Math.round(width),
-      height: Math.min(height, Math.max(380, availH)),
+      pageWidth: Math.round(pageWidth),
+      pageHeight,
       isPortrait: true,
     };
   }
 
-  // Two-page spread on tablet & desktop (guaranteed zero horizontal overflow)
+  // Two-page physical spread (desktop & tablet, guaranteed zero horizontal overflow)
   const maxSpreadW = Math.min(vw - 96, 920);
-  const maxH = Math.min(vh - 215, 600);
+  const maxH = Math.min(vh - 220, 595);
   const pageWByWidth = maxSpreadW / 2;
   const pageWByHeight = maxH * 0.75;
-  const width = Math.round(Math.max(290, Math.min(pageWByWidth, pageWByHeight)));
-  const height = Math.round(width / 0.75);
-  return { width, height, isPortrait: false };
+  const pageWidth = Math.round(Math.max(296, Math.min(pageWByWidth, pageWByHeight)));
+  const pageHeight = Math.round(pageWidth / 0.75);
+  return { pageWidth, pageHeight, isPortrait: false };
+}
+
+interface BookSheet {
+  key: string;
+  front: ReactNode;
+  back: ReactNode;
+  isFrontCover?: boolean;
+  isBackCover?: boolean;
 }
 
 export function BirthdayBook({ content, onFinishBook, onOpenQR }: BirthdayBookProps) {
-  const flipBookRef = useRef<HTMLFlipBookHandle | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const hasAutoOpenedRef = useRef(false);
-  const userInteractedRef = useRef(false);
-
   const [dims, setDims] = useState<BookDimensions>(() => computeBookDimensions());
-  const [currentPage, setCurrentPage] = useState(0);
-  const [flipState, setFlipState] = useState<FlipState>('read');
-  const [bookReady, setBookReady] = useState(false);
-  const [edgePulseKey, setEdgePulseKey] = useState(0);
 
-  // Build balanced page list so `showCover` spreads are always mathematically even
-  const innerNeedsExtraLeaf = useMemo(() => {
-    const innerCount = 1 + content.pages.length + 1; // dedication + photos + closingNote
-    return innerCount % 2 === 1;
-  }, [content.pages.length]);
+  // Desktop/Tablet single source of truth: number of turned two-sided physical sheets (0 .. sheets.length)
+  const [turnedCount, setTurnedCount] = useState(0);
+  // Mobile single source of truth: currently visible page index (0 .. flatPages.length - 1)
+  const [mobilePageIndex, setMobilePageIndex] = useState(0);
 
-  const totalPages = useMemo(() => {
-    const innerCount = 1 + content.pages.length + 1 + (innerNeedsExtraLeaf ? 1 : 0);
-    return 1 + innerCount + 1; // front cover + inner + back cover
-  }, [content.pages.length, innerNeedsExtraLeaf]);
+  // Active animating sheet / page (kept elevated on z-index throughout the entire flip!)
+  const [activeSheet, setActiveSheet] = useState<number | null>(null);
+  const [mobileFlipping, setMobileFlipping] = useState<{
+    index: number;
+    direction: 'forward' | 'backward';
+  } | null>(null);
 
+  // Single-flight animation mutex preventing overlapping double-clicks or mid-air jumps
+  const isAnimatingRef = useRef(false);
+  const [isAnimating, setIsAnimating] = useState(false);
+  const flipTimerRef = useRef<number | null>(null);
+
+  // Live drag/scrub state (null when idle)
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [mobileDrag, setMobileDrag] = useState<MobileDragState | null>(null);
+  const didDragRef = useRef(false);
+  const userInteractedRef = useRef(false);
+  const hasAutoOpenedRef = useRef(false);
+
+  // Preload ALL book photographs up front so zero blank frames or flashes occur mid-flip
+  useEffect(() => {
+    content.pages.forEach((p) => {
+      const img = new Image();
+      img.decoding = 'sync';
+      img.src = p.image;
+    });
+  }, [content.pages]);
+
+  // Build ordered flat pages (always mathematically balanced for two-sided physical sheets)
+  const flatPages = useMemo<
+    Array<{ key: string; node: ReactNode; isCover?: 'front' | 'back' }>
+  >(() => {
+    const list: Array<{ key: string; node: ReactNode; isCover?: 'front' | 'back' }> = [
+      {
+        key: 'front-cover',
+        isCover: 'front',
+        node: (
+          <FrontCoverPage
+            coverTitle={content.coverTitle}
+            coverSubtitle={content.coverSubtitle}
+            friendName={content.friendName}
+            coverDateLine={content.coverDateLine}
+          />
+        ),
+      },
+      {
+        key: 'dedication',
+        node: (
+          <DedicationPage
+            label={content.dedication.label}
+            heading={content.dedication.heading}
+            message={content.dedication.message}
+            from={content.dedication.from}
+            side="left"
+          />
+        ),
+      },
+      ...content.pages.map((page, idx) => {
+        const absoluteIdx = idx + 2;
+        const side: 'left' | 'right' = absoluteIdx % 2 === 1 ? 'left' : 'right';
+        return {
+          key: page.id,
+          node: (
+            <BookPage
+              page={page}
+              side={side}
+              pageNumber={idx + 1}
+              totalMemoryPages={content.pages.length}
+            />
+          ),
+        };
+      }),
+      {
+        key: 'closing-note',
+        node: (
+          <ClosingNotePage
+            label={content.closingNote.label}
+            heading={content.closingNote.heading}
+            message={content.closingNote.message}
+            side={(content.pages.length + 2) % 2 === 1 ? 'left' : 'right'}
+          />
+        ),
+      },
+    ];
+
+    // Ensure even total page count (inner pages + front + back) for real paired sheets
+    if (list.length % 2 === 1) {
+      list.push({
+        key: 'finale-prompt',
+        node: (
+          <FinalePromptPage
+            buttonText={content.closingNote.buttonText}
+            onOpenFinale={onFinishBook}
+            side="right"
+          />
+        ),
+      });
+    }
+
+    list.push({
+      key: 'back-cover',
+      isCover: 'back',
+      node: (
+        <BackCoverPage
+          friendName={content.friendName}
+          buttonText={content.closingNote.buttonText}
+          onOpenFinale={onFinishBook}
+        />
+      ),
+    });
+
+    return list;
+  }, [content, onFinishBook]);
+
+  // Pair flat pages into real physical two-sided sheets for desktop/tablet
+  const sheets = useMemo<BookSheet[]>(() => {
+    const result: BookSheet[] = [];
+    for (let i = 0; i < flatPages.length; i += 2) {
+      const front = flatPages[i];
+      const back = flatPages[i + 1];
+      result.push({
+        key: `sheet-${front.key}-${back.key}`,
+        front: front.node,
+        back: back.node,
+        isFrontCover: front.isCover === 'front',
+        isBackCover: back.isCover === 'back',
+      });
+    }
+    return result;
+  }, [flatPages]);
+
+  const sheetCount = sheets.length;
+  const maxMobileIndex = flatPages.length - 1;
+
+  // Keep desktop & mobile indexes synchronized if the viewport crosses the 768px breakpoint
   useEffect(() => {
     const handleResize = () => {
       const next = computeBookDimensions();
-      setDims((prev) =>
-        Math.abs(prev.width - next.width) > 12 ||
-        Math.abs(prev.height - next.height) > 12 ||
-        prev.isPortrait !== next.isPortrait
+      setDims((prev) => {
+        if (prev.isPortrait !== next.isPortrait) {
+          if (next.isPortrait) {
+            setMobilePageIndex((idx) =>
+              idx === 0 && turnedCount === 0
+                ? 0
+                : Math.min(maxMobileIndex, turnedCount === sheetCount ? maxMobileIndex : turnedCount * 2 - 1)
+            );
+          } else {
+            setTurnedCount((prevT) =>
+              prevT === 0 && mobilePageIndex === 0
+                ? 0
+                : mobilePageIndex >= maxMobileIndex
+                  ? sheetCount
+                  : Math.ceil(mobilePageIndex / 2)
+            );
+          }
+          return next;
+        }
+        return Math.abs(prev.pageWidth - next.pageWidth) > 10 ||
+          Math.abs(prev.pageHeight - next.pageHeight) > 10
           ? next
-          : prev
-      );
+          : prev;
+      });
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, [maxMobileIndex, mobilePageIndex, sheetCount, turnedCount]);
+
+  // Clean up timer on unmount
+  useEffect(() => {
+    return () => {
+      if (flipTimerRef.current !== null) window.clearTimeout(flipTimerRef.current);
+    };
   }, []);
 
-  // Cancel auto-open as soon as user interacts manually with the book
-  const markUserInteracted = useCallback(() => {
+  const finishFlipAfter = useCallback((durationMs: number, onDone?: () => void) => {
+    if (flipTimerRef.current !== null) window.clearTimeout(flipTimerRef.current);
+    flipTimerRef.current = window.setTimeout(() => {
+      isAnimatingRef.current = false;
+      setIsAnimating(false);
+      setActiveSheet(null);
+      setMobileFlipping(null);
+      flipTimerRef.current = null;
+      onDone?.();
+    }, durationMs);
+  }, []);
+
+  // Desktop sheet turn (locked cleanly while animating)
+  const flipDesktopNext = useCallback(() => {
+    if (isAnimatingRef.current || drag) return;
+    if (turnedCount >= sheetCount) {
+      onFinishBook();
+      return;
+    }
+    const targetSheet = turnedCount;
+    isAnimatingRef.current = true;
+    setIsAnimating(true);
+    setActiveSheet(targetSheet);
+    setTurnedCount(targetSheet + 1);
+    finishFlipAfter(FLIP_DURATION_MS + 40);
+  }, [drag, finishFlipAfter, onFinishBook, sheetCount, turnedCount]);
+
+  const flipDesktopPrev = useCallback(() => {
+    if (isAnimatingRef.current || drag) return;
+    if (turnedCount <= 0) return;
+    const targetSheet = turnedCount - 1;
+    isAnimatingRef.current = true;
+    setIsAnimating(true);
+    setActiveSheet(targetSheet);
+    setTurnedCount(targetSheet);
+    finishFlipAfter(FLIP_DURATION_MS + 40);
+  }, [drag, finishFlipAfter, turnedCount]);
+
+  // Mobile single-page turn (locked cleanly while animating; double rAF ensures compositor paints start angle)
+  const flipMobileNext = useCallback(() => {
+    if (isAnimatingRef.current || mobileDrag) return;
+    if (mobilePageIndex >= maxMobileIndex) {
+      onFinishBook();
+      return;
+    }
+    const outgoing = mobilePageIndex;
+    isAnimatingRef.current = true;
+    setIsAnimating(true);
+    setMobileFlipping({ index: outgoing, direction: 'forward' });
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        setMobilePageIndex(outgoing + 1);
+      });
+    });
+    finishFlipAfter(FLIP_DURATION_MS + 40);
+  }, [finishFlipAfter, maxMobileIndex, mobileDrag, mobilePageIndex, onFinishBook]);
+
+  const flipMobilePrev = useCallback(() => {
+    if (isAnimatingRef.current || mobileDrag) return;
+    if (mobilePageIndex <= 0) return;
+    const incoming = mobilePageIndex - 1;
+    isAnimatingRef.current = true;
+    setIsAnimating(true);
+    setMobileFlipping({ index: incoming, direction: 'backward' });
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        setMobilePageIndex(incoming);
+      });
+    });
+    finishFlipAfter(FLIP_DURATION_MS + 40);
+  }, [finishFlipAfter, mobileDrag, mobilePageIndex]);
+
+  const handleNext = useCallback(() => {
     userInteractedRef.current = true;
-  }, []);
+    if (dims.isPortrait) flipMobileNext();
+    else flipDesktopNext();
+  }, [dims.isPortrait, flipDesktopNext, flipMobileNext]);
 
-  // Initial cinematic cover swing open (runs once after outer entrance settles).
-  // Note: react-pageflip attaches `onInit` AFTER `loadFromHTML()`, so we check the
-  // imperative `pageFlip()` ref directly inside the timeout rather than gating on `onInit`.
+  const handlePrev = useCallback(() => {
+    userInteractedRef.current = true;
+    if (dims.isPortrait) flipMobilePrev();
+    else flipDesktopPrev();
+  }, [dims.isPortrait, flipDesktopPrev, flipMobilePrev]);
+
+  // Gentle automatic hardcover swing-open after entrance settles (cancelled if user touches/clicks first)
   useEffect(() => {
     if (hasAutoOpenedRef.current) return;
-
     const prefersReduced =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -120,374 +373,570 @@ export function BirthdayBook({ content, onFinishBook, onOpenQR }: BirthdayBookPr
     }
 
     const timer = window.setTimeout(() => {
-      if (hasAutoOpenedRef.current || userInteractedRef.current) return;
-      const instance = flipBookRef.current?.pageFlip();
-      if (!instance) return;
-      if (instance.getCurrentPageIndex() === 0) {
-        hasAutoOpenedRef.current = true;
-        setBookReady(true);
-        setEdgePulseKey((k) => k + 1);
-        instance.flipNext('bottom');
+      if (hasAutoOpenedRef.current || userInteractedRef.current || isAnimatingRef.current) return;
+      hasAutoOpenedRef.current = true;
+      if (dims.isPortrait) {
+        if (mobilePageIndex === 0) flipMobileNext();
+      } else {
+        if (turnedCount === 0) flipDesktopNext();
       }
     }, AUTO_OPEN_DELAY_MS);
 
     return () => window.clearTimeout(timer);
+    // Intentionally run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync pure-CSS active spread markers directly on page DOM nodes
-  // so page inner animations settle smoothly without ever recreating `bookPages`
-  useEffect(() => {
-    const stageEl = stageRef.current;
-    if (!stageEl) return;
-
-    const visibleIndices = new Set<number>();
-    if (currentPage === 0 || currentPage >= totalPages - 1 || dims.isPortrait) {
-      visibleIndices.add(currentPage);
-    } else {
-      // Two-page spread with showCover=true: left is odd index, right is even index
-      const leftIdx = currentPage % 2 === 1 ? currentPage : currentPage - 1;
-      visibleIndices.add(leftIdx);
-      visibleIndices.add(leftIdx + 1);
-    }
-
-    const pageNodes = stageEl.querySelectorAll<HTMLElement>('[data-book-page]');
-    pageNodes.forEach((node) => {
-      const idx = Number(node.getAttribute('data-book-page'));
-      node.setAttribute('data-spread-active', visibleIndices.has(idx) ? 'true' : 'false');
-    });
-  }, [currentPage, totalPages, dims.isPortrait, flipState, bookReady]);
-
-  const handleInit = useCallback((e: { data: { page: number; mode: 'portrait' | 'landscape' } }) => {
-    setCurrentPage(e.data.page);
-    setBookReady(true);
-  }, []);
-
-  const handleFlipEvent = useCallback((e: { data: number }) => {
-    setCurrentPage(e.data);
-    setEdgePulseKey((k) => k + 1);
-  }, []);
-
-  const handleChangeState = useCallback((e: { data: FlipState }) => {
-    setFlipState(e.data);
-    if (e.data === 'user_fold' || e.data === 'flipping') {
-      userInteractedRef.current = true;
-    }
-    if (e.data === 'flipping') {
-      setEdgePulseKey((k) => k + 1);
-    }
-    // Re-sync actual page index when a fold settles cleanly back to 'read'
-    if (e.data === 'read') {
-      const instance = flipBookRef.current?.pageFlip();
-      if (instance) {
-        setCurrentPage(instance.getCurrentPageIndex());
-      }
-    }
-  }, []);
-
-  const isBusyFlipping = flipState === 'flipping';
-
-  const handleFlipPrev = useCallback(() => {
-    markUserInteracted();
-    if (isBusyFlipping) return;
-    const instance = flipBookRef.current?.pageFlip();
-    if (!instance || instance.getCurrentPageIndex() <= 0) return;
-    setEdgePulseKey((k) => k + 1);
-    instance.flipPrev('bottom');
-  }, [isBusyFlipping, markUserInteracted]);
-
-  const handleFlipNext = useCallback(() => {
-    markUserInteracted();
-    if (isBusyFlipping) return;
-    const instance = flipBookRef.current?.pageFlip();
-    const actualPage = instance ? instance.getCurrentPageIndex() : currentPage;
-    if (actualPage >= totalPages - 1) {
-      onFinishBook();
-      return;
-    }
-    setEdgePulseKey((k) => k + 1);
-    instance?.flipNext('bottom');
-  }, [currentPage, isBusyFlipping, markUserInteracted, onFinishBook, totalPages]);
-
-  // Keyboard navigation synced with flipState
+  // Keyboard arrow navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight') handleFlipNext();
-      if (e.key === 'ArrowLeft') handleFlipPrev();
+      if (e.key === 'ArrowRight') handleNext();
+      if (e.key === 'ArrowLeft') handlePrev();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleFlipNext, handleFlipPrev]);
+  }, [handleNext, handlePrev]);
 
-  // Build a flat, strictly valid, memoized array of book pages:
-  // - Never contains `false`/`null` (which crashes react-pageflip's cloneElement)
-  // - Stays referentially stable across `currentPage` / `flipState` updates so curls never jitter
-  const bookPages = useMemo(() => {
-    const items = [
-      <FrontCoverPage
-        key="front-cover"
-        pageIndex={0}
-        coverTitle={content.coverTitle}
-        coverSubtitle={content.coverSubtitle}
-        friendName={content.friendName}
-        coverDateLine={content.coverDateLine}
-      />,
-      <DedicationPage
-        key="dedication"
-        pageIndex={1}
-        label={content.dedication.label}
-        heading={content.dedication.heading}
-        message={content.dedication.message}
-        from={content.dedication.from}
-        side="left"
-      />,
-      ...content.pages.map((page, idx) => {
-        const absoluteIdx = idx + 2;
-        const side: 'left' | 'right' = absoluteIdx % 2 === 1 ? 'left' : 'right';
-        return (
-          <BookPage
-            key={page.id}
-            pageIndex={absoluteIdx}
-            page={page}
-            side={side}
-            pageNumber={idx + 1}
-            totalMemoryPages={content.pages.length}
-          />
-        );
-      }),
-      <ClosingNotePage
-        key="closing-note"
-        pageIndex={content.pages.length + 2}
-        label={content.closingNote.label}
-        heading={content.closingNote.heading}
-        message={content.closingNote.message}
-        side={(content.pages.length + 2) % 2 === 1 ? 'left' : 'right'}
-      />,
-    ];
+  // --- Desktop real-time drag/scrub & click-side handling ---
+  const onDesktopPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if ((e.target as HTMLElement).closest('button, a')) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      userInteractedRef.current = true;
+      if (isAnimatingRef.current) return;
 
-    if (innerNeedsExtraLeaf) {
-      items.push(
-        <FinalePromptPage
-          key="finale-prompt"
-          pageIndex={content.pages.length + 3}
-          buttonText={content.closingNote.buttonText}
-          onOpenFinale={onFinishBook}
-          side="right"
-        />
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const isRightSide = relX >= rect.width / 2;
+
+      didDragRef.current = false;
+
+      if (isRightSide && turnedCount < sheetCount) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setActiveSheet(turnedCount);
+        setDrag({
+          sheetIndex: turnedCount,
+          direction: 'forward',
+          startX: e.clientX,
+          angle: 0,
+          pointerId: e.pointerId,
+        });
+      } else if (!isRightSide && turnedCount > 0) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setActiveSheet(turnedCount - 1);
+        setDrag({
+          sheetIndex: turnedCount - 1,
+          direction: 'backward',
+          startX: e.clientX,
+          angle: -180,
+          pointerId: e.pointerId,
+        });
+      }
+    },
+    [sheetCount, turnedCount]
+  );
+
+  const onDesktopPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      if (Math.abs(dx) > DRAG_THRESHOLD_PX) didDragRef.current = true;
+
+      const span = Math.max(180, dims.pageWidth * 0.92);
+      if (drag.direction === 'forward') {
+        const progress = Math.max(0, Math.min(1, -dx / span));
+        setDrag((prev) => (prev ? { ...prev, angle: -180 * progress } : null));
+      } else {
+        const progress = Math.max(0, Math.min(1, dx / span));
+        setDrag((prev) => (prev ? { ...prev, angle: -180 + 180 * progress } : null));
+      }
+    },
+    [dims.pageWidth, drag]
+  );
+
+  const onDesktopPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+
+      const { sheetIndex, direction, angle } = drag;
+      const wasClick = !didDragRef.current;
+
+      setDrag(null);
+      isAnimatingRef.current = true;
+      setIsAnimating(true);
+
+      if (direction === 'forward') {
+        const progress = -angle / 180;
+        const shouldCommit = wasClick || progress >= COMMIT_PROGRESS;
+        const remaining = shouldCommit ? 1 - progress : progress;
+        const dur = Math.max(260, Math.round(FLIP_DURATION_MS * Math.max(0.35, remaining)));
+        setActiveSheet(sheetIndex);
+        setTurnedCount(shouldCommit ? sheetIndex + 1 : sheetIndex);
+        finishFlipAfter(dur + 35);
+      } else {
+        const progress = (180 + angle) / 180;
+        const shouldCommit = wasClick || progress >= COMMIT_PROGRESS;
+        const remaining = shouldCommit ? 1 - progress : progress;
+        const dur = Math.max(260, Math.round(FLIP_DURATION_MS * Math.max(0.35, remaining)));
+        setActiveSheet(sheetIndex);
+        setTurnedCount(shouldCommit ? sheetIndex : sheetIndex + 1);
+        finishFlipAfter(dur + 35);
+      }
+    },
+    [drag, finishFlipAfter]
+  );
+
+  // --- Mobile touch-drag/swipe & tap-side handling ---
+  const onMobilePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if ((e.target as HTMLElement).closest('button, a')) return;
+      userInteractedRef.current = true;
+      if (isAnimatingRef.current) return;
+
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const isRightSide = relX >= rect.width * 0.45;
+      didDragRef.current = false;
+
+      if (isRightSide && mobilePageIndex < maxMobileIndex) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setMobileDrag({
+          direction: 'forward',
+          startX: e.clientX,
+          progress: 0,
+          pointerId: e.pointerId,
+        });
+      } else if (!isRightSide && mobilePageIndex > 0) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setMobileDrag({
+          direction: 'backward',
+          startX: e.clientX,
+          progress: 0,
+          pointerId: e.pointerId,
+        });
+      }
+    },
+    [maxMobileIndex, mobilePageIndex]
+  );
+
+  const onMobilePointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!mobileDrag || e.pointerId !== mobileDrag.pointerId) return;
+      const dx = e.clientX - mobileDrag.startX;
+      if (Math.abs(dx) > DRAG_THRESHOLD_PX) didDragRef.current = true;
+
+      const span = Math.max(160, dims.pageWidth * 0.85);
+      const progress =
+        mobileDrag.direction === 'forward'
+          ? Math.max(0, Math.min(1, -dx / span))
+          : Math.max(0, Math.min(1, dx / span));
+
+      setMobileDrag((prev) => (prev ? { ...prev, progress } : null));
+    },
+    [dims.pageWidth, mobileDrag]
+  );
+
+  const onMobilePointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!mobileDrag || e.pointerId !== mobileDrag.pointerId) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+
+      const { direction, progress } = mobileDrag;
+      const wasClick = !didDragRef.current;
+      const shouldCommit = wasClick || progress >= 0.22;
+      const dur = Math.max(
+        280,
+        Math.round(FLIP_DURATION_MS * (shouldCommit ? Math.max(0.4, 1 - progress) : Math.max(0.3, progress)))
       );
-    }
 
-    items.push(
-      <BackCoverPage
-        key="back-cover"
-        pageIndex={totalPages - 1}
-        friendName={content.friendName}
-        buttonText={content.closingNote.buttonText}
-        onOpenFinale={onFinishBook}
-      />
-    );
+      setMobileDrag(null);
+      isAnimatingRef.current = true;
+      setIsAnimating(true);
 
-    return items;
-  }, [content, innerNeedsExtraLeaf, onFinishBook, totalPages]);
+      if (direction === 'forward') {
+        if (shouldCommit) {
+          setMobileFlipping({ index: mobilePageIndex, direction: 'forward' });
+          setMobilePageIndex(mobilePageIndex + 1);
+        }
+        finishFlipAfter(dur + 35);
+      } else {
+        if (shouldCommit) {
+          setMobileFlipping({ index: mobilePageIndex - 1, direction: 'backward' });
+          setMobilePageIndex(mobilePageIndex - 1);
+        }
+        finishFlipAfter(dur + 35);
+      }
+    },
+    [finishFlipAfter, mobileDrag, mobilePageIndex]
+  );
 
-  const isOnCover = currentPage === 0;
-  const isOnBackCover = currentPage >= totalPages - 1;
+  // Derived states for UI sync
+  const isOnCover = dims.isPortrait ? mobilePageIndex === 0 : turnedCount === 0;
+  const isOnBackCover = dims.isPortrait
+    ? mobilePageIndex >= maxMobileIndex
+    : turnedCount >= sheetCount;
   const isOpenSpread = !isOnCover && !isOnBackCover;
 
-  // Accurate spread-aware page indicator synced to actual visible pages
   const statusText = useMemo(() => {
     if (isOnCover) return 'Cover';
     if (isOnBackCover) return 'Back Cover';
-    const innerTotal = totalPages - 2;
-    if (dims.isPortrait) {
-      return `Page ${currentPage} of ${innerTotal}`;
-    }
-    const leftIdx = currentPage % 2 === 1 ? currentPage : currentPage - 1;
+    const innerTotal = flatPages.length - 2;
+    if (dims.isPortrait) return `Page ${mobilePageIndex} of ${innerTotal}`;
+    const leftIdx = turnedCount * 2 - 1;
     const rightIdx = Math.min(leftIdx + 1, innerTotal);
     return leftIdx === rightIdx
       ? `Page ${leftIdx} of ${innerTotal}`
       : `Pages ${leftIdx}–${rightIdx} of ${innerTotal}`;
-  }, [currentPage, dims.isPortrait, isOnBackCover, isOnCover, totalPages]);
+  }, [dims.isPortrait, flatPages.length, isOnBackCover, isOnCover, mobilePageIndex, turnedCount]);
 
-  const flipKey = `${dims.isPortrait ? 'p' : 'l'}-${dims.width}-${content.pages.length}`;
-
-  // Visual frame width matches single closed page on mobile, full spread on desktop
-  const bookFrameWidth = dims.isPortrait ? dims.width : dims.width * 2;
+  // Smooth book-centering horizontal offset on desktop (keeps closed front/back cover dead-center!)
+  const desktopShiftX = useMemo(() => {
+    if (isOnCover) return -dims.pageWidth / 2;
+    if (isOnBackCover) return dims.pageWidth / 2;
+    return 0;
+  }, [dims.pageWidth, isOnBackCover, isOnCover]);
 
   return (
     <motion.section
       key="book"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      exit={{ opacity: 0, filter: 'blur(10px)' }}
-      transition={{ duration: 0.75, ease: [0.22, 1, 0.36, 1] }}
+      exit={{ opacity: 0, filter: 'blur(8px)' }}
+      transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
       className="relative z-10 flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-x-hidden px-3 py-6 sm:px-6"
       aria-label="Interactive birthday memory book"
     >
-      {/* Subtle floating hearts & particles drifting around the open spread */}
+      {/* Subtle floating hearts around the open spread */}
       <div
         className={`pointer-events-none absolute inset-0 transition-opacity duration-1000 ${
-          isOpenSpread ? 'opacity-70' : 'opacity-35'
+          isOpenSpread ? 'opacity-70' : 'opacity-30'
         }`}
       >
         <FloatingHearts count={10} />
       </div>
 
-      {/* Outer cinematic entrance container (fade + gentle rise ONLY — no scale/rotateY/x on HTMLFlipBook) */}
+      {/* Outer cinematic entrance (fade + tiny gentle rise) */}
       <motion.div
-        initial={{ opacity: 0, y: 18 }}
+        initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.85, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
         className="relative z-10 flex w-full flex-col items-center"
       >
-        {/* Subtle warm top heading */}
+        {/* Top subtle caption */}
         <div className="mb-4 text-center sm:mb-5">
           <p className="font-sans text-[10px] uppercase tracking-[0.3em] text-pink-200/75 sm:text-xs">
             {content.coverTitle}
           </p>
           <p className="mt-1 font-serif text-sm italic text-pink-100/65 sm:text-base">
             {isOnCover
-              ? 'Opening your birthday keepsake...'
+              ? 'Click or swipe the cover to open your book'
               : isOnBackCover
-                ? 'Ready for the final message?'
-                : 'Turn pages by clicking corners, dragging, swiping, or using arrows'}
+                ? 'Ready for your final birthday wish?'
+                : 'Click either side, drag a page, swipe, or use arrows'}
           </p>
         </div>
 
-        {/* Book Stage (NO Framer Motion transforms on this container or HTMLFlipBook!) */}
-        <div
-          ref={stageRef}
-          data-flip-state={flipState}
-          onPointerDownCapture={markUserInteracted}
-          onTouchStartCapture={markUserInteracted}
-          className="book-stage relative flex w-full max-w-[980px] items-center justify-center"
-        >
-          {/* Ambient pink/purple aura bloom behind the book */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: isOpenSpread ? 0.92 : 0.6 }}
-            transition={{ duration: 1.1, ease: 'easeOut' }}
-            className="pointer-events-none absolute left-1/2 top-1/2 h-[86%] w-[84%] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[82px]"
+        {/* Book Stage */}
+        <div className="relative flex w-full items-center justify-center">
+          {/* Soft pink/purple ambient aura bloom behind book */}
+          <div
+            className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full blur-[86px] transition-all duration-700"
             style={{
+              width: dims.isPortrait ? dims.pageWidth * 1.45 : dims.pageWidth * 2.1,
+              height: dims.pageHeight * 0.92,
+              opacity: isAnimating || drag || mobileDrag ? 0.92 : isOpenSpread ? 0.72 : 0.48,
               background:
-                'radial-gradient(ellipse, rgba(255,46,147,0.28) 0%, rgba(147,51,234,0.2) 52%, transparent 76%)',
+                'radial-gradient(ellipse, rgba(255,46,147,0.34) 0%, rgba(147,51,234,0.22) 52%, transparent 76%)',
             }}
           />
 
-          {/* Tightly sized keepsake frame around the book spread */}
-          <div
-            className="relative mx-auto max-w-full"
-            style={{
-              width: bookFrameWidth,
-              height: dims.height,
-            }}
-          >
-            {/* Outer reactive rim glow & shadow bed dynamically fitted to closed cover vs open spread */}
+          {/* ================= DESKTOP / TABLET TWO-PAGE 3D BOOK ================= */}
+          {!dims.isPortrait && (
             <div
-              className={`book-rim-glow pointer-events-none absolute -bottom-1 -top-1 rounded-md transition-[left,right,opacity,box-shadow] duration-700 ease-out ${
-                !dims.isPortrait && isOnCover
-                  ? 'left-1/2 -right-1'
-                  : !dims.isPortrait && isOnBackCover
-                    ? '-left-1 right-1/2'
-                    : '-left-1 -right-1'
-              }`}
-              aria-hidden="true"
-            />
-
-            {/* Hardcover drop shadow bed */}
-            <div
-              className={`pointer-events-none absolute -bottom-4 h-10 rounded-[100%] bg-black/75 blur-xl transition-[left,right,opacity] duration-700 ease-out ${
-                !dims.isPortrait && isOnCover
-                  ? 'left-[53%] right-4'
-                  : !dims.isPortrait && isOnBackCover
-                    ? 'left-4 right-[53%]'
-                    : 'left-4 right-4'
-              }`}
-              aria-hidden="true"
-            />
-
-            {/* Un-transformed HTMLFlipBook root (exact pointer & touch curl math) */}
-            <HTMLFlipBook
-              key={flipKey}
-              ref={flipBookRef}
-              width={dims.width}
-              height={dims.height}
-              size="fixed"
-              minWidth={240}
-              maxWidth={480}
-              minHeight={340}
-              maxHeight={640}
-              drawShadow={true}
-              maxShadowOpacity={0.68}
-              flippingTime={FLIPPING_TIME_MS}
-              showCover={true}
-              usePortrait={dims.isPortrait}
-              mobileScrollSupport={true}
-              clickEventForward={true}
-              useMouseEvents={true}
-              showPageCorners={true}
-              swipeDistance={22}
-              onInit={handleInit}
-              onFlip={handleFlipEvent}
-              onChangeState={handleChangeState}
-              className="relative z-10 mx-auto"
+              className="relative select-none"
+              style={{
+                width: dims.pageWidth * 2,
+                height: dims.pageHeight,
+                perspective: '2200px',
+                touchAction: 'pan-y',
+              }}
             >
-              {bookPages}
-            </HTMLFlipBook>
-
-            {/* Z-layered pointer-events-none lighting overlays inside the book frame */}
-            <div
-              className="pointer-events-none absolute inset-0 z-20 overflow-hidden rounded-sm"
-              aria-hidden="true"
-            >
-              {/* Dynamic center spine crease shading on open desktop spread */}
-              {!dims.isPortrait && (
+              {/* Centered translating spine cradle */}
+              <div
+                onPointerDown={onDesktopPointerDown}
+                onPointerMove={onDesktopPointerMove}
+                onPointerUp={onDesktopPointerUp}
+                onPointerCancel={onDesktopPointerUp}
+                className="relative h-full w-full cursor-pointer"
+                style={{
+                  transform: `translate3d(${desktopShiftX}px, 0, 0)`,
+                  transformStyle: 'preserve-3d',
+                  transition: drag ? 'none' : `transform ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
+                }}
+              >
+                {/* Grounded drop shadow bed matching open/closed shape */}
                 <div
-                  className={`book-spine-overlay absolute inset-y-0 left-1/2 w-16 -translate-x-1/2 ${
-                    isOpenSpread
-                      ? flipState === 'flipping' || flipState === 'user_fold'
-                        ? 'opacity-95'
-                        : 'opacity-70'
-                      : 'opacity-0'
-                  }`}
-                />
-              )}
-
-              {/* Subtle pink/purple rim sheen sweep triggered on page flips */}
-              {edgePulseKey > 0 && (
-                <div
-                  key={edgePulseKey}
-                  className="book-edge-sweep absolute inset-0"
+                  className="pointer-events-none absolute -bottom-5 h-11 rounded-[100%] bg-black/75 blur-xl"
                   style={{
-                    background:
-                      'linear-gradient(105deg, transparent 22%, rgba(255,119,188,0.16) 46%, rgba(183,122,255,0.14) 54%, transparent 78%)',
+                    left: isOnCover ? '52%' : '3%',
+                    right: isOnBackCover ? '52%' : '3%',
+                    transition: `left ${FLIP_DURATION_MS}ms ${FLIP_EASING}, right ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
                   }}
                 />
+
+                {/* Layered physical page-stack thickness cues on right & left edges */}
+                {!isOnBackCover && (
+                  <div
+                    className="pointer-events-none absolute bottom-[3px] top-[3px] left-1/2 rounded-r-sm bg-gradient-to-r from-[#d8c4b5] via-[#efe3d7] to-[#cbb2a1] shadow-[4px_0_12px_rgba(0,0,0,0.4)]"
+                    style={{
+                      width: dims.pageWidth + Math.min(10, Math.max(0, (sheetCount - turnedCount) * 2)),
+                      zIndex: 0,
+                      transition: `width ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
+                    }}
+                  />
+                )}
+                {!isOnCover && (
+                  <div
+                    className="pointer-events-none absolute bottom-[3px] top-[3px] right-1/2 rounded-l-sm bg-gradient-to-l from-[#d8c4b5] via-[#efe3d7] to-[#cbb2a1] shadow-[-4px_0_12px_rgba(0,0,0,0.4)]"
+                    style={{
+                      width: dims.pageWidth + Math.min(10, Math.max(0, turnedCount * 2)),
+                      zIndex: 0,
+                      transition: `width ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
+                    }}
+                  />
+                )}
+
+                {/* Physical Two-Sided Sheets (NO cloning, NO DOM hijacking, ZERO z-fighting!) */}
+                {sheets.map((sheet, i) => {
+                  const isTurned = i < turnedCount;
+                  const isDraggingThis = drag?.sheetIndex === i;
+                  const isActiveThis = activeSheet === i || isDraggingThis;
+
+                  const angle = isDraggingThis ? drag.angle : isTurned ? -180 : 0;
+                  const turnProgress = Math.max(0, Math.min(1, -angle / 180)); // 0 (flat right) -> 1 (flat left)
+                  // Sinusoidal bend shadow peaks sharply when the leaf stands upright at 90°!
+                  const midArc = Math.sin(turnProgress * Math.PI);
+
+                  const zIndex = isActiveThis
+                    ? sheetCount + 20
+                    : isTurned
+                      ? i + 1
+                      : sheetCount - i;
+
+                  const transitionStyle = isDraggingThis
+                    ? 'none'
+                    : `transform ${FLIP_DURATION_MS}ms ${FLIP_EASING}`;
+
+                  return (
+                    <div
+                      key={sheet.key}
+                      className="book-sheet"
+                      style={{
+                        zIndex,
+                        transform: `rotateY(${angle}deg)`,
+                        transition: transitionStyle,
+                      }}
+                    >
+                      {/* FRONT FACE (right-side surface when flat) */}
+                      <div className="book-face-front">
+                        {sheet.front}
+                        {/* Dynamic curl lighting & specular sheen synchronized to sheet angle */}
+                        <div
+                          className="pointer-events-none absolute inset-0 rounded-r-sm"
+                          style={{
+                            opacity: Math.max(0, midArc * 0.65 + (turnProgress > 0.5 ? 0.18 : 0)),
+                            background:
+                              'linear-gradient(to left, rgba(16,4,18,0.42) 0%, rgba(16,4,18,0.12) 24%, rgba(255,244,250,0.22) 52%, rgba(24,6,20,0.26) 100%)',
+                            transition: isDraggingThis
+                              ? 'none'
+                              : `opacity ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
+                          }}
+                        />
+                        {/* Cast shadow left behind on the right stack as an earlier sheet lifts over it */}
+                        {!isTurned && i === turnedCount && isAnimating && activeSheet === i - 1 && (
+                          <div
+                            className="pointer-events-none absolute inset-0 rounded-r-sm"
+                            style={{
+                              background:
+                                'linear-gradient(to right, rgba(12,3,14,0.34) 0%, rgba(12,3,14,0.08) 45%, transparent 80%)',
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      {/* BACK FACE (left-side surface when turned) */}
+                      <div className="book-face-back">
+                        {sheet.back}
+                        {/* Dynamic curl lighting synchronized to sheet angle */}
+                        <div
+                          className="pointer-events-none absolute inset-0 rounded-l-sm"
+                          style={{
+                            opacity: Math.max(0, midArc * 0.62 + (turnProgress < 0.5 ? 0.18 : 0)),
+                            background:
+                              'linear-gradient(to right, rgba(16,4,18,0.42) 0%, rgba(16,4,18,0.12) 24%, rgba(255,244,250,0.2) 52%, rgba(24,6,20,0.24) 100%)',
+                            transition: isDraggingThis
+                              ? 'none'
+                              : `opacity ${FLIP_DURATION_MS}ms ${FLIP_EASING}`,
+                          }}
+                        />
+                        {/* Cast shadow left behind on the left stack as a later sheet returns over it */}
+                        {isTurned && i === turnedCount - 1 && isAnimating && activeSheet === i + 1 && (
+                          <div
+                            className="pointer-events-none absolute inset-0 rounded-l-sm"
+                            style={{
+                              background:
+                                'linear-gradient(to left, rgba(12,3,14,0.34) 0%, rgba(12,3,14,0.08) 45%, transparent 80%)',
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Dynamic subtle center spine shadow sitting cleanly in the crease only when open */}
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-1/2 w-10 -translate-x-1/2"
+                  style={{
+                    zIndex: sheetCount + 5,
+                    opacity: isOpenSpread ? 0.72 : 0,
+                    background:
+                      'linear-gradient(to right, transparent 0%, rgba(20,5,18,0.22) 38%, rgba(8,2,10,0.44) 50%, rgba(20,5,18,0.22) 62%, transparent 100%)',
+                    transition: `opacity ${Math.round(FLIP_DURATION_MS * 0.6)}ms ease`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* ================= MOBILE SINGLE-PAGE 3D BOOK ================= */}
+          {dims.isPortrait && (
+            <div
+              onPointerDown={onMobilePointerDown}
+              onPointerMove={onMobilePointerMove}
+              onPointerUp={onMobilePointerUp}
+              onPointerCancel={onMobilePointerUp}
+              className="relative select-none"
+              style={{
+                width: dims.pageWidth,
+                height: dims.pageHeight,
+                perspective: '1900px',
+                touchAction: 'pan-y',
+              }}
+            >
+              {/* Soft grounded shadow */}
+              <div className="pointer-events-none absolute inset-x-4 -bottom-4 h-9 rounded-[100%] bg-black/75 blur-xl" />
+
+              {/* Subtle right-edge page stack depth */}
+              {mobilePageIndex < maxMobileIndex && (
+                <div className="pointer-events-none absolute bottom-[3px] -right-1.5 top-[3px] w-2 rounded-r-sm bg-gradient-to-r from-[#d6c1b3] to-[#f1e5d8] shadow-[3px_0_10px_rgba(0,0,0,0.35)]" />
               )}
 
-              {/* Delicate inner vignette tying open paper gently into dark scene */}
-              <div
-                className={`absolute inset-y-0 rounded-sm transition-[left,right,opacity] duration-700 ease-out ${
-                  !dims.isPortrait && isOnCover
-                    ? 'left-1/2 right-0 opacity-80'
-                    : !dims.isPortrait && isOnBackCover
-                      ? 'left-0 right-1/2 opacity-80'
-                      : 'left-0 right-0 opacity-100'
-                }`}
-                style={{
-                  boxShadow:
-                    'inset 0 0 0 1px rgba(255, 196, 226, 0.14), inset 0 12px 24px -18px rgba(0, 0, 0, 0.35), inset 0 -12px 24px -18px rgba(0, 0, 0, 0.35)',
-                }}
-              />
+              {flatPages.map((item, i) => {
+                const isCurrent = i === mobilePageIndex;
+                const isNext = i === mobilePageIndex + 1;
+                const isPrev = i === mobilePageIndex - 1;
+                const isDraggingForward =
+                  mobileDrag?.direction === 'forward' && i === mobilePageIndex;
+                const isDraggingBackward =
+                  mobileDrag?.direction === 'backward' && i === mobilePageIndex - 1;
+                const isOutgoingForward =
+                  mobileFlipping?.direction === 'forward' && i === mobileFlipping.index;
+                const isIncomingBackward =
+                  mobileFlipping?.direction === 'backward' && i === mobileFlipping.index;
+
+                // Keep prev, current, next, and active flipping leaves composited so reverse flips never snap
+                const shouldShow =
+                  isPrev || isCurrent || isNext || isDraggingBackward || isOutgoingForward || isIncomingBackward;
+
+                let rotateY = 0;
+                let opacity = 1;
+                let zIndex = 1;
+
+                if (isDraggingForward) {
+                  rotateY = -108 * mobileDrag.progress;
+                  opacity = mobileDrag.progress > 0.72 ? 1 - (mobileDrag.progress - 0.72) / 0.28 : 1;
+                  zIndex = flatPages.length + 20;
+                } else if (isDraggingBackward) {
+                  rotateY = -108 * (1 - mobileDrag.progress);
+                  opacity = mobileDrag.progress < 0.28 ? mobileDrag.progress / 0.28 : 1;
+                  zIndex = flatPages.length + 20;
+                } else if (i < mobilePageIndex) {
+                  rotateY = -108;
+                  opacity = 0;
+                  zIndex = flatPages.length + 20;
+                } else if (isCurrent) {
+                  rotateY = 0;
+                  opacity = 1;
+                  zIndex = flatPages.length + 12;
+                } else if (isNext) {
+                  rotateY = 0;
+                  opacity = 1;
+                  zIndex = flatPages.length + 6;
+                } else if (isPrev) {
+                  rotateY = -108;
+                  opacity = 0;
+                  zIndex = flatPages.length + 1;
+                }
+
+                const useInstant = isDraggingForward || isDraggingBackward;
+                const opacityDelayMs =
+                  isOutgoingForward || i < mobilePageIndex ? Math.round(FLIP_DURATION_MS * 0.38) : 0;
+                const flipTransition = useInstant
+                  ? 'none'
+                  : `transform ${FLIP_DURATION_MS}ms ${FLIP_EASING}, opacity ${Math.round(
+                      FLIP_DURATION_MS * 0.45
+                    )}ms ease ${opacityDelayMs}ms`;
+
+                const shadeOpacity = isDraggingForward
+                  ? Math.sin(mobileDrag.progress * Math.PI) * 0.5
+                  : isDraggingBackward
+                    ? Math.sin((1 - mobileDrag.progress) * Math.PI) * 0.5
+                    : 0;
+
+                return (
+                  <div
+                    key={item.key}
+                    className="absolute inset-0 will-change-transform"
+                    style={{
+                      display: shouldShow ? 'block' : 'none',
+                      zIndex,
+                      transformOrigin: 'left center',
+                      transform: `rotateY(${rotateY}deg)`,
+                      opacity,
+                      pointerEvents: isCurrent ? 'auto' : 'none',
+                      transition: flipTransition,
+                      backfaceVisibility: 'hidden',
+                      WebkitBackfaceVisibility: 'hidden',
+                    }}
+                  >
+                    {item.node}
+                    <div
+                      className="pointer-events-none absolute inset-0 rounded-r-sm"
+                      style={{
+                        opacity: shadeOpacity,
+                        background:
+                          'linear-gradient(to left, rgba(16,4,18,0.45) 0%, rgba(16,4,18,0.12) 35%, transparent 100%)',
+                      }}
+                    />
+                  </div>
+                );
+              })}
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Minimal Elegant Controls synced to flipState & actual spread */}
+        {/* Minimal Controls synced strictly to single source of truth & animation lock */}
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3 sm:mt-7 sm:gap-4">
           <button
             type="button"
-            onClick={handleFlipPrev}
-            disabled={isOnCover || isBusyFlipping}
+            onClick={handlePrev}
+            disabled={isOnCover || isAnimating}
             aria-label="Previous page"
             className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-pink-300/25 bg-white/5 text-pink-100 backdrop-blur-md transition-all hover:border-pink-400/60 hover:bg-pink-500/15 disabled:cursor-not-allowed disabled:opacity-30"
           >
@@ -513,8 +962,8 @@ export function BirthdayBook({ content, onFinishBook, onOpenQR }: BirthdayBookPr
           ) : (
             <button
               type="button"
-              onClick={handleFlipNext}
-              disabled={isBusyFlipping}
+              onClick={handleNext}
+              disabled={isAnimating}
               aria-label="Next page"
               className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-pink-300/25 bg-white/5 text-pink-100 backdrop-blur-md transition-all hover:border-pink-400/60 hover:bg-pink-500/15 disabled:cursor-not-allowed disabled:opacity-35"
             >
