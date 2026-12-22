@@ -1,4 +1,6 @@
 
+export const DEPLOYED_WEBSITE_URL = 'https://vyshhbirthdaywebsite.vercel.app/';
+
 export interface BirthdayPageItem {
   id: string;
   image: string;
@@ -175,5 +177,5 @@ I hope we create memories that we'll laugh about even years from now!`,
     signature: 'Your Bestie ❤️',
   },
 
-  publicUrl: 'https://vyshhbirthdaywebsite.vercel.app/',
+  publicUrl: DEPLOYED_WEBSITE_URL,
 };

@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { motion } from 'framer-motion';
-import { ChevronLeft, ChevronRight, QrCode, Sparkles } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import type { BirthdayContentConfig } from '../data/birthdayContent';
 import { FloatingHearts } from './FloatingHearts';
 import {
@@ -23,7 +23,6 @@ import {
 interface BirthdayBookProps {
   content: BirthdayContentConfig;
   onFinishBook: () => void;
-  onOpenQR: () => void;
 }
 
 interface BookDimensions {
@@ -95,7 +94,7 @@ interface BookSheet {
   isBackCover?: boolean;
 }
 
-export function BirthdayBook({ content, onFinishBook, onOpenQR }: BirthdayBookProps) {
+export function BirthdayBook({ content, onFinishBook }: BirthdayBookProps) {
   const [dims, setDims] = useState<BookDimensions>(() => computeBookDimensions());
 
   // Desktop/Tablet single source of truth: number of turned two-sided physical sheets (0 .. sheets.length)
@@ -972,17 +971,6 @@ export function BirthdayBook({ content, onFinishBook, onOpenQR }: BirthdayBookPr
           )}
         </div>
       </motion.div>
-
-      {/* Whisper-quiet QR shortcut in corner for creator */}
-      <button
-        type="button"
-        onClick={onOpenQR}
-        title="Open QR Code Generator"
-        aria-label="Open QR Code Generator"
-        className="fixed bottom-4 right-4 z-30 flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/40 text-pink-200/55 backdrop-blur-md transition-all hover:border-pink-400/50 hover:bg-pink-500/20 hover:text-pink-100"
-      >
-        <QrCode className="h-4 w-4" />
-      </button>
     </motion.section>
   );
 }

@@ -1,21 +1,20 @@
 import { motion } from 'framer-motion';
-import { BookOpen, QrCode, RotateCcw } from 'lucide-react';
-import type { BirthdayContentConfig } from '../data/birthdayContent';
+import { BookOpen, RotateCcw } from 'lucide-react';
+import { DEPLOYED_WEBSITE_URL, type BirthdayContentConfig } from '../data/birthdayContent';
 import { FloatingHearts } from './FloatingHearts';
 import { HeartPhotoCollage } from './HeartPhotoCollage';
+import { WebsiteQRCode } from './WebsiteQRCode';
 
 interface FinalMessageProps {
   content: BirthdayContentConfig;
   onReplay: () => void;
   onReopenBook: () => void;
-  onOpenQR: () => void;
 }
 
 export function FinalMessage({
   content,
   onReplay,
   onReopenBook,
-  onOpenQR,
 }: FinalMessageProps) {
   return (
     <motion.section
@@ -97,7 +96,7 @@ export function FinalMessage({
         <motion.div
           initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 1.2, duration: 0.7 }}
+          transition={{ delay: 1.1, duration: 0.7 }}
           className="mt-9 flex flex-wrap items-center justify-center gap-3"
         >
           <button
@@ -117,15 +116,15 @@ export function FinalMessage({
             <BookOpen className="h-3.5 w-3.5" />
             <span>Reopen Book</span>
           </button>
+        </motion.div>
 
-          <button
-            type="button"
-            onClick={onOpenQR}
-            className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-pink-500/90 via-fuchsia-500/90 to-purple-500/90 px-5 py-2.5 font-sans text-xs font-medium uppercase tracking-[0.16em] text-white shadow-[0_0_24px_rgba(255,46,147,0.42)] transition-transform hover:scale-[1.03]"
-          >
-            <QrCode className="h-3.5 w-3.5" />
-            <span>QR Code</span>
-          </button>
+        {/* Direct, scannable, clickable QR code (no popup, no input box) */}
+        <motion.div
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 1.3, duration: 0.75 }}
+        >
+          <WebsiteQRCode url={DEPLOYED_WEBSITE_URL} />
         </motion.div>
       </div>
     </motion.section>
